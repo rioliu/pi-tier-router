@@ -6,7 +6,7 @@
 
 [![npm](https://img.shields.io/npm/v/pi-tier-router.svg)](https://www.npmjs.com/package/pi-tier-router)
 [![repo size](https://img.shields.io/github/repo-size/rioliu/pi-tier-router.svg)](https://github.com/rioliu/pi-tier-router)
-[![License: MIT](https://img.shields.io/github/license/rioliu/pi-tier-router)](LICENSE)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-blue.svg)](LICENSE)
 [![Pi extension](https://img.shields.io/badge/Pi-extension-6c5ce7)](https://github.com/earendil-works/pi)
 
 > **Pay for difficulty, not for every message.** Routine work runs on the cheap model; only genuinely hard issues escalate to the strong one.
