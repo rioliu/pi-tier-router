@@ -222,4 +222,4 @@ directly shapes a layer of the `local -> flash rating -> Jev` chain. The full an
 
 ## License
 
-MIT
+MITNC-1.0 (MIT + NO CLAUDE) - see [LICENSE](LICENSE).
