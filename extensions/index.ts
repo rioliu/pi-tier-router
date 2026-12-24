@@ -36,10 +36,18 @@
  *
  * route() serves the decision taken at prompt time to every request of that
  * agent run - tool-loop continuations included - so one prompt is one
- * decision, and the next prompt re-decides. Requests outside the agent loop
- * (compaction summaries) go to flash. Set AUTO_ROUTER_DEBUG=1 for a one-line
- * trace of which layer decided; /auto-router status reports how often the
- * local layer decided on its own.
+ * decision, and the next prompt re-decides. The verdict is then applied
+ * through a sticky tier (config key "policy", default "sticky"): escalation
+ * to pro switches once - the one prompt-cache miss worth paying - while a
+ * flash verdict while pro is held is suppressed instead of re-billing the
+ * whole context for a downgrade. The tier reopens only when the epoch ends:
+ * a new session branch, a compaction that shrinks the context by more than
+ * half (a cheap switch), or a retry leaving the model that just failed.
+ * "per-prompt" restores re-deciding on every prompt. Requests outside the
+ * agent loop (compaction summaries) go to flash. Set AUTO_ROUTER_DEBUG=1 for
+ * a one-line trace of which layer decided; /auto-router status reports how
+ * often the local layer decided on its own and what the tier spent on
+ * switches.
  *
  * Select with /model -> router/auto; Ctrl+S saves it as the default.
  */
@@ -65,6 +73,10 @@ import type {
  *   ~/.pi/agent/extensions/auto-router.json
  *   { "flash-model": "deepseek/deepseek-v4-flash",
  *     "pro-model":   "deepseek/deepseek-v4-pro" }
+ *
+ * Optional keys, read but never written by the wizard: "policy"
+ * ("sticky" | "per-prompt", default "sticky") and "notice-switches"
+ * (boolean, default true - notify once per applied model switch).
  *
  * Pi's files stay Pi's: the only value read from settings.json is the default
  * model id (to warn when it changes), and models.json is never touched -
@@ -166,7 +178,7 @@ export function writeOwnConfig(flashModel: string, proModel: string): string {
 	// look different while pointing at the same file.
 	const legacy = legacyConfigFile();
 	if (existsSync(legacy) && !samePath(legacy, file)) rmSync(legacy);
-	refreshRoles();
+	refreshConfig();
 	return file;
 }
 
@@ -176,6 +188,20 @@ function readRoles(): { flash: Role; pro: Role } {
 		flash: parseRole(own?.["flash-model"], DEFAULT_FLASH),
 		pro: parseRole(own?.["pro-model"], DEFAULT_PRO),
 	};
+}
+
+/** How a verdict is applied to the physical model. "sticky" (default) holds
+ * the tier: one-way escalation, downgrades only at an epoch boundary.
+ * "per-prompt" applies every verdict, paying a cache miss on each flip. */
+export type RouterPolicy = "sticky" | "per-prompt";
+
+function readPolicy(): RouterPolicy {
+	return readOwnConfig()?.["policy"] === "per-prompt" ? "per-prompt" : "sticky";
+}
+
+/** Notify once per applied model switch (config key "notice-switches"). */
+function readNoticeSwitches(): boolean {
+	return readOwnConfig()?.["notice-switches"] !== false;
 }
 
 /**
@@ -202,8 +228,13 @@ migrateLegacyConfig();
 /** Roles are re-read at session and prompt boundaries, so editing the config
  * changes routing behavior without restarting Pi. */
 let ROLES = readRoles();
+let POLICY: RouterPolicy = readPolicy();
+let NOTICE_SWITCHES = readNoticeSwitches();
 
-function refreshRoles(): boolean {
+/** Roles, policy and notice settings are re-read at session and prompt
+ * boundaries, so editing the config changes routing behavior without
+ * restarting Pi. Returns true when the roles changed. */
+function refreshConfig(): boolean {
 	const next = readRoles();
 	const changed =
 		next.flash.provider !== ROLES.flash.provider ||
@@ -211,6 +242,8 @@ function refreshRoles(): boolean {
 		next.pro.provider !== ROLES.pro.provider ||
 		next.pro.id !== ROLES.pro.id;
 	if (changed) ROLES = next;
+	POLICY = readPolicy();
+	NOTICE_SWITCHES = readNoticeSwitches();
 	return changed;
 }
 
@@ -265,6 +298,16 @@ interface AutoState {
 	rated: Difficulty;
 	/** Which layer decided; absent when inherited from a previous turn. */
 	source?: RatingSource;
+	/** The physical tier the branch holds: what the sticky policy served. */
+	tier?: Difficulty;
+	/** Estimated context tokens at the last request; a >50% drop ends the epoch. */
+	peak?: number;
+	/** Physical-model switches applied this session (prompt-cache misses paid). */
+	switches?: number;
+	/** Downgrade verdicts held back by the sticky policy. */
+	suppressed?: number;
+	/** Estimated USD of prompt-cache misses paid this session. */
+	missCost?: number;
 }
 
 type AutoRequest = ModelRouteRequest<AutoState>;
@@ -527,6 +570,9 @@ export const stats = {
 	keep: 0,
 	direct: 0,
 	inherited: 0,
+	switches: 0,
+	suppressed: 0,
+	missCost: 0,
 };
 
 function resetStats(): void {
@@ -861,6 +907,116 @@ function routeTo(request: AutoRequest, ctx: ExtensionContext, rated: Difficulty,
 	return { model, thinkingLevel: request.thinkingLevel, state };
 }
 
+/** Which role the last successful response used; undefined when it is not one of ours. */
+function roleOf(model: { provider: string; id: string } | undefined): Difficulty | undefined {
+	if (isRole(model, ROLES.pro)) return "pro";
+	if (isRole(model, ROLES.flash)) return "flash";
+	return undefined;
+}
+
+/** Rough context size: characters / 4. An estimate for miss-cost accounting,
+ * never a billing figure. */
+export function estimateContextTokens(messages: readonly Message[]): number {
+	let chars = 0;
+	for (const message of messages) {
+		const content = (message as { content?: unknown }).content;
+		if (typeof content === "string") {
+			chars += content.length;
+		} else if (Array.isArray(content)) {
+			for (const block of content) {
+				const text = (block as { text?: unknown } | null)?.text;
+				if (typeof text === "string") chars += text.length;
+			}
+		}
+	}
+	return Math.ceil(chars / 4);
+}
+
+/** Extra cost of re-billing the context at input price instead of reading it
+ * from the prompt cache. Models without cache pricing have no miss to pay. */
+function missCostUsd(model: { cost?: { input?: number; cacheRead?: number } } | undefined, tokens: number): number {
+	const input = model?.cost?.input ?? 0;
+	const cacheRead = model?.cost?.cacheRead ?? 0;
+	if (cacheRead <= 0 || input <= cacheRead) return 0;
+	return (tokens / 1e6) * (input - cacheRead);
+}
+
+/** Context shrink that marks a compaction: the epoch ends because a switch
+ * on a small context is cheap. */
+const COMPACTION_SHRINK = 0.5;
+
+function contextShrank(request: AutoRequest, prevState: AutoState): boolean {
+	const peak = prevState.peak ?? 0;
+	if (peak <= 0) return false;
+	return estimateContextTokens(request.messages) < peak * COMPACTION_SHRINK;
+}
+
+/** Apply a verdict to the physical tier. Escalation switches (the one miss
+ * worth paying); a downgrade is held unless the epoch ended or a retry leaves
+ * the failing model. "per-prompt" applies every verdict. Exported for tests. */
+export function applyStickyPolicy(
+	prev: Difficulty | undefined,
+	decided: Difficulty,
+	policy: RouterPolicy,
+	freshEpoch: boolean,
+): { rated: Difficulty; switched: boolean; suppressed: boolean } {
+	if (prev === undefined || prev === decided) return { rated: decided, switched: false, suppressed: false };
+	if (policy === "per-prompt") return { rated: decided, switched: true, suppressed: false };
+	// flash -> pro: pay the miss once, hold pro for the rest of the epoch.
+	if (prev === "flash") return { rated: decided, switched: true, suppressed: false };
+	// pro -> flash: hold pro while the context is large; the epoch boundary
+	// (new branch, compaction) is where a downgrade is cheap enough to take.
+	if (freshEpoch) return { rated: decided, switched: true, suppressed: false };
+	return { rated: "pro", switched: false, suppressed: true };
+}
+
+/** Serve a decision through the sticky tier: one place where switches are
+ * applied, counted, costed and announced. */
+function serveRoute(
+	request: AutoRequest,
+	ctx: ExtensionContext,
+	decided: Difficulty,
+	source: RatingSource | undefined,
+): ModelRoute<AutoState> {
+	const prev = roleOf(request.previous?.model);
+	const prevState = request.state;
+	const freshEpoch = !prevState || contextShrank(request, prevState);
+	// A retry may leave the model that just failed - recovery, not a cache choice.
+	const leavingFailing =
+		request.reason === "retry" && request.failed !== undefined && roleOf(request.failed.model) === prev;
+	const applied = applyStickyPolicy(prev, decided, POLICY, freshEpoch || leavingFailing);
+	const tokens = estimateContextTokens(request.messages);
+	const targetRole = applied.rated === "pro" ? ROLES.pro : ROLES.flash;
+	const miss = applied.switched
+		? missCostUsd(ctx.modelRegistry.find(targetRole.provider, targetRole.id), tokens)
+		: 0;
+
+	if (applied.switched) {
+		stats.switches++;
+		stats.missCost += miss;
+		debugRating(`switch ${prev}->${applied.rated}, ~${tokens} tokens, miss $${miss.toFixed(6)}`);
+		if (NOTICE_SWITCHES) {
+			const cost = miss > 0 ? `est. $${miss.toFixed(4)}` : "no prompt-cache pricing, no miss cost";
+			report(ctx, `router: ${prev}→${applied.rated}, ~${tokens} tokens re-billed (${cost})`, "info");
+		}
+	} else if (applied.suppressed) {
+		if (request.reason === "user") stats.suppressed++;
+		debugRating(`suppressed downgrade: holding pro (verdict ${decided})`);
+	}
+
+	const state: AutoState = {
+		rated: decided,
+		tier: applied.rated,
+		peak: freshEpoch ? tokens : Math.max(prevState?.peak ?? 0, tokens),
+		switches: (prevState?.switches ?? 0) + (applied.switched ? 1 : 0),
+		suppressed: (prevState?.suppressed ?? 0) + (applied.suppressed ? 1 : 0),
+		missCost: (prevState?.missCost ?? 0) + miss,
+	};
+	const remembered = source ?? prevState?.source;
+	if (remembered !== undefined) state.source = remembered;
+	return routeTo(request, ctx, applied.rated, state);
+}
+
 type Registry = ExtensionContext["modelRegistry"];
 
 /** Resolve the routable pair; undefined when either model is missing or unauthenticated. */
@@ -1105,7 +1261,7 @@ export interface ConfigCheckContext {
  * and an issue is announced when it appears, not on every prompt.
  */
 export function checkConfig(ctx: ConfigCheckContext): void {
-	refreshRoles();
+	refreshConfig();
 	const current = readDefaultModel();
 	const issues: { message: string; type: "info" | "warning" | "error" }[] = [];
 
@@ -1166,9 +1322,10 @@ async function routeVirtual(request: AutoRequest, ctx: ExtensionContext): Promis
 
 	// The decision taken when this prompt arrived. Every request of the run -
 	// tool-loop continuations included - is served by it, so one prompt is one
-	// decision and the cache stays warm inside the run.
+	// decision; serveRoute then applies it through the sticky tier, so the
+	// physical model only changes when the policy allows a switch.
 	if (PENDING && PENDING.source !== "chain") {
-		return routeTo(request, ctx, PENDING.rated, { rated: PENDING.rated, source: PENDING.source });
+		return serveRoute(request, ctx, PENDING.rated, PENDING.source);
 	}
 
 	// The hook did not run for this request (resume, late extension load):
@@ -1177,16 +1334,12 @@ async function routeVirtual(request: AutoRequest, ctx: ExtensionContext): Promis
 		const state = request.state;
 		if (state?.rated) {
 			stats.inherited++;
-			return routeTo(request, ctx, state.rated, state);
+			return serveRoute(request, ctx, state.tier ?? state.rated, state.source);
 		}
-		const previousRole: Difficulty | undefined = isRole(request.previous?.model, ROLES.pro)
-			? "pro"
-			: isRole(request.previous?.model, ROLES.flash)
-				? "flash"
-				: undefined;
+		const previousRole = roleOf(request.previous?.model);
 		if (request.reason !== "user" && previousRole) {
 			stats.inherited++;
-			return routeTo(request, ctx, previousRole, { rated: previousRole });
+			return serveRoute(request, ctx, previousRole, undefined);
 		}
 	}
 
@@ -1214,7 +1367,7 @@ async function routeVirtual(request: AutoRequest, ctx: ExtensionContext): Promis
 	}
 	// Remember it for the rest of this run so continuations do not re-rate.
 	PENDING = { rated, source };
-	return routeTo(request, ctx, rated, { rated, source });
+	return serveRoute(request, ctx, rated, source);
 }
 
 export default function (pi: ExtensionAPI) {
@@ -1254,6 +1407,7 @@ export default function (pi: ExtensionAPI) {
 					`pro:     ${roles.pro.provider}/${roles.pro.id}`,
 					`pair:    ${pair ? "resolved in catalog" : "NOT available"}`,
 					`default: ${readDefaultModel() ?? "(unset)"}`,
+					`policy:  ${POLICY} (switches ${stats.switches}, suppressed ${stats.suppressed}, est. miss cost $${stats.missCost.toFixed(4)})`,
 					`local:   ${stats.local}/${stats.prompts} prompts decided locally (${coverage}%), ${stats.abstain} sent to the chain`,
 					memoryLine,
 					`chain:   self ${stats.self}, jev ${stats.jev}, keep ${stats.keep}, direct ${stats.direct}, inherited ${stats.inherited}`,
