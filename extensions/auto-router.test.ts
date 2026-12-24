@@ -16,7 +16,7 @@ copyFileSync(REAL, COPY);
 writeFileSync(path.join(root, "settings.json"), JSON.stringify({ defaultProvider: "router", defaultModel: "auto" }));
 process.env.PI_CODING_AGENT_DIR = root;
 
-const { default: factory, chooseRating, rateWithJev, decideLocally, analyzePrompt, textSketch, queryMemory, resetMemoryCache, reloadMemory, memoryEntries, MEMORY_RING, MEMORY_KEEP_LINES, stats, parseRole, parseSelfRating, checkConfig, writeOwnConfig } =
+const { default: factory, chooseRating, rateWithJev, decideLocally, analyzePrompt, textSketch, queryMemory, resetMemoryCache, reloadMemory, memoryEntries, MEMORY_RING, MEMORY_KEEP_LINES, stats, parseRole, parseSelfRating, checkConfig, writeOwnConfig, applyStickyPolicy, estimateContextTokens } =
 	await import(pathToFileURL(COPY).href);
 
 // Package installs keep their config next to their own extension file, with an
@@ -34,7 +34,7 @@ const MIMO = FALLBACK.provider;
 const ownConfig = (value: Record<string, unknown> | null) =>
 	value === null ? rmSync(CONFIG, { force: true }) : writeFileSync(CONFIG, JSON.stringify(value));
 
-function registry(models: { provider: string; id: string }[]) {
+function registry(models: { provider: string; id: string; cost?: object }[]) {
 	return {
 		find: (provider: string, id: string) => models.find((m) => m.provider === provider && m.id === id),
 		hasConfiguredAuth: () => true,
@@ -406,7 +406,7 @@ async function run() {
 	assert.ok(bigDecision.signals.includes("big-context") && bigDecision.signals.includes("multi-file"));
 
 	// before_agent_start -> route(): one prompt, one decision -------------------
-	ownConfig({ "flash-model": `${MIMO}/mimo-v2.6-flash`, "pro-model": `${MIMO}/mimo-v2.6-pro` });
+	ownConfig({ "flash-model": `${MIMO}/mimo-v2.6-flash`, "pro-model": `${MIMO}/mimo-v2.6-pro`, "notice-switches": false });
 	const handlers = new Map<string, any>();
 	const commands = new Map<string, any>();
 	let routed: any;
@@ -627,8 +627,197 @@ async function run() {
 		console.log = origLog;
 	}
 
+	// ---- sticky tier: one-way escalation, held downgrades, epochs ----
+	const flashRole = { provider: MIMO, id: "mimo-v2.6-flash" };
+	const proRole = { provider: MIMO, id: "mimo-v2.6-pro" };
+	const req = (
+		prompt: string,
+		opts: { previous?: object; state?: any; reason?: string; failed?: object; messages?: any[] } = {},
+	) => ({
+		reason: opts.reason ?? "user",
+		messages: opts.messages ?? [{ role: "user", content: prompt, timestamp: Date.now() }],
+		thinkingLevel: "medium",
+		state: opts.state,
+		previous: opts.previous ? { model: opts.previous, thinkingLevel: "medium" } : undefined,
+		failed: opts.failed,
+		signal: undefined,
+	});
+	const modelOfRoute = (r: any) => `${r.model.provider}/${r.model.id}`;
+	// Requests share one large, stable context - like a real branch, where only
+	// a compaction ever shrinks it - so the shrink detector stays quiet until (4).
+	const sessionMessages = [
+		{ role: "user", content: `${stackPrompt}\n${"context line\n".repeat(400)}`, timestamp: Date.now() },
+	];
+
+	fire("agent_end");
+	fire("session_start", {}); // re-reads the config (sticky default) + resets the tally
+	const sw0 = stats.switches;
+	const sup0 = stats.suppressed;
+
+	// (1) flash held, local layer says pro -> one escalation: the one miss worth paying
+	fire("before_agent_start", { prompt: stackPrompt });
+	const escalated = await routed(req(stackPrompt, { previous: flashRole, messages: sessionMessages }), wireCtx);
+	assert.equal(modelOfRoute(escalated), `${MIMO}/mimo-v2.6-pro`, "escalation applies");
+	assert.equal(escalated.state.tier, "pro");
+	assert.equal(escalated.state.rated, "pro");
+	assert.equal(escalated.state.source, "local");
+	assert.equal(escalated.state.switches, 1);
+	assert.equal(stats.switches, sw0 + 1);
+	assert.equal(stats.suppressed, sup0);
+
+	// (2) a flash verdict while pro is held: suppressed, no miss paid
+	fire("agent_end");
+	fire("before_agent_start", { prompt: "hi" });
+	const held = await routed(req("hi", { previous: proRole, state: escalated.state, messages: sessionMessages }), wireCtx);
+	assert.equal(modelOfRoute(held), `${MIMO}/mimo-v2.6-pro`, "sticky holds pro");
+	assert.equal(held.state.tier, "pro");
+	assert.equal(held.state.rated, "flash", "the verdict itself is still recorded");
+	assert.equal(held.state.suppressed, 1);
+	assert.equal(stats.suppressed, sup0 + 1);
+	assert.equal(stats.switches, sw0 + 1, "a held downgrade is not a switch");
+
+	// (3) the same downgrade under a large context still holds, and the peak is tracked
+	fire("agent_end");
+	fire("before_agent_start", { prompt: "hi" });
+	const loaded = await routed(req("hi", { previous: proRole, state: held.state, messages: sessionMessages }), wireCtx);
+	assert.equal(modelOfRoute(loaded), `${MIMO}/mimo-v2.6-pro`, "still held with a large context");
+	assert.ok(loaded.state.peak > 1000, `peak tracks the context (${loaded.state.peak})`);
+	assert.equal(loaded.state.suppressed, 2);
+
+	// (4) compaction shrinks the context by more than half -> epoch ends, flash applies
+	fire("agent_end");
+	fire("before_agent_start", { prompt: "hi" });
+	const postCompaction = await routed(req("hi", { previous: proRole, state: loaded.state }), wireCtx);
+	assert.equal(modelOfRoute(postCompaction), `${MIMO}/mimo-v2.6-flash`, "post-compaction downgrade applies");
+	assert.equal(postCompaction.state.tier, "flash");
+	assert.equal(stats.switches, sw0 + 2);
+
+	// (5) per-prompt policy restores re-deciding on every prompt
+	ownConfig({
+		"flash-model": `${MIMO}/mimo-v2.6-flash`,
+		"pro-model": `${MIMO}/mimo-v2.6-pro`,
+		policy: "per-prompt",
+		"notice-switches": false,
+	});
+	fire("session_start", {}); // re-reads the config
+	assert.equal(stats.switches, 0, "session_start resets the tally");
+	fire("before_agent_start", { prompt: "hi" });
+	const free = await routed(req("hi", { previous: proRole }), wireCtx);
+	assert.equal(modelOfRoute(free), `${MIMO}/mimo-v2.6-flash`, "per-prompt applies every verdict");
+	assert.equal(stats.switches, 1);
+
+	// (6) a retry may leave the model that just failed, even mid-epoch
+	ownConfig({
+		"flash-model": `${MIMO}/mimo-v2.6-flash`,
+		"pro-model": `${MIMO}/mimo-v2.6-pro`,
+		"notice-switches": false,
+	});
+	fire("session_start", {}); // back to the sticky default
+	fire("before_agent_start", { prompt: "hi" });
+	const retried = await routed(
+		req("hi", {
+			previous: proRole,
+			reason: "retry",
+			failed: { model: proRole, message: { stopReason: "error" } },
+			state: held.state, // tier=pro, context not shrunk: suppression would fire without the exemption
+			messages: sessionMessages,
+		}),
+		wireCtx,
+	);
+	assert.equal(modelOfRoute(retried), `${MIMO}/mimo-v2.6-flash`, "retry moves off the failing model");
+
+	// (7) a switch notifies once (on by default); a held downgrade stays quiet
+	const notices: [string, string?][] = [];
+	const noticeCtx: any = {
+		...wireCtx,
+		hasUI: true,
+		ui: { notify: (m: string, t?: string) => notices.push([m, t]) },
+	};
+	ownConfig({ "flash-model": `${MIMO}/mimo-v2.6-flash`, "pro-model": `${MIMO}/mimo-v2.6-pro` }); // notice on
+	fire("agent_end");
+	fire("session_start", {}, noticeCtx);
+	fire("before_agent_start", { prompt: stackPrompt });
+	const noticed = await routed(req(stackPrompt, { previous: flashRole, messages: sessionMessages }), noticeCtx);
+	assert.equal(modelOfRoute(noticed), `${MIMO}/mimo-v2.6-pro`);
+	assert.equal(notices.length, 1, "one notice per applied switch");
+	assert.match(notices[0][0], /flash→pro/);
+	assert.match(notices[0][0], /re-billed/);
+	assert.equal(notices[0][1], "info");
+	fire("agent_end");
+	fire("before_agent_start", { prompt: "hi" });
+	await routed(req("hi", { previous: proRole, state: noticed.state, messages: sessionMessages }), noticeCtx);
+	assert.equal(notices.length, 1, "a held downgrade stays quiet");
+
+	// notice-switches: false silences it
+	ownConfig({
+		"flash-model": `${MIMO}/mimo-v2.6-flash`,
+		"pro-model": `${MIMO}/mimo-v2.6-pro`,
+		"notice-switches": false,
+	});
+	fire("session_start", {}, noticeCtx);
+	fire("before_agent_start", { prompt: stackPrompt });
+	const quiet = await routed(req(stackPrompt, { previous: flashRole }), noticeCtx);
+	assert.equal(modelOfRoute(quiet), `${MIMO}/mimo-v2.6-pro`);
+	assert.equal(notices.length, 1, "notice-switches=false silences the switch notice");
+
+	// (8) status reports the policy and its counters
+	ownConfig({
+		"flash-model": `${MIMO}/mimo-v2.6-flash`,
+		"pro-model": `${MIMO}/mimo-v2.6-pro`,
+		"notice-switches": false,
+	});
+	fire("session_start", {});
+	const statusLines: string[] = [];
+	const savedLog = console.log;
+	console.log = (...args: unknown[]) => {
+		statusLines.push(args.map(String).join(" "));
+	};
+	try {
+		await commands.get("auto-router").handler("status", cmdCtx);
+	} finally {
+		console.log = savedLog;
+	}
+	assert.ok(
+		statusLines.some((line) => line.includes("policy:") && line.includes("sticky")),
+		`status must report the policy (${statusLines.join(" | ")})`,
+	);
+	assert.ok(statusLines.some((line) => line.includes("miss cost")), "status reports the miss cost");
+
+	// (9) miss-cost accounting: a priced model records the re-bill, an unpriced one records none
+	const pricedReg: any = registry([
+		{ provider: MIMO, id: "mimo-v2.6-flash", cost: { input: 3, output: 15, cacheRead: 0.3, cacheWrite: 3.75, total: 0 } },
+		{ provider: MIMO, id: "mimo-v2.6-pro", cost: { input: 14, output: 60, cacheRead: 1.4, cacheWrite: 17.5, total: 0 } },
+	]);
+	wireCtx.modelRegistry = pricedReg;
+	fire("agent_end");
+	fire("session_start", {});
+	fire("before_agent_start", { prompt: stackPrompt });
+	const priced = await routed(req(stackPrompt, { previous: flashRole }), wireCtx);
+	assert.equal(modelOfRoute(priced), `${MIMO}/mimo-v2.6-pro`);
+	assert.ok(stats.missCost > 0, `priced switch records a miss cost (${stats.missCost})`);
+	assert.ok(priced.state.missCost > 0, "the cost travels in the state too");
+	// no prompt-cache pricing -> no miss cost to account
+	wireCtx.modelRegistry = ratingReg;
+	fire("agent_end");
+	fire("session_start", {});
+	fire("before_agent_start", { prompt: "hi" });
+	const unpriced = await routed(req("hi", { previous: proRole }), wireCtx);
+	assert.equal(modelOfRoute(unpriced), `${MIMO}/mimo-v2.6-flash`);
+	assert.equal(stats.missCost, 0, "without cache pricing a switch costs nothing to account");
+
+	// (10) the policy rules and the token estimate in isolation
+	assert.deepEqual(applyStickyPolicy(undefined, "pro", "sticky", false), { rated: "pro", switched: false, suppressed: false });
+	assert.deepEqual(applyStickyPolicy("flash", "flash", "sticky", false), { rated: "flash", switched: false, suppressed: false });
+	assert.deepEqual(applyStickyPolicy("flash", "pro", "sticky", false), { rated: "pro", switched: true, suppressed: false });
+	assert.deepEqual(applyStickyPolicy("pro", "flash", "sticky", false), { rated: "pro", switched: false, suppressed: true });
+	assert.deepEqual(applyStickyPolicy("pro", "flash", "sticky", true), { rated: "flash", switched: true, suppressed: false });
+	assert.deepEqual(applyStickyPolicy("pro", "flash", "per-prompt", false), { rated: "flash", switched: true, suppressed: false });
+	assert.equal(estimateContextTokens([{ role: "user", content: "12345678", timestamp: 0 } as any]), 2);
+	assert.equal(estimateContextTokens([{ role: "user", content: [{ type: "text", text: "1234567890" }] } as any]), 3);
+	assert.equal(estimateContextTokens([]), 0);
+
 	console.log(
-		"all checkConfig + writeOwnConfig + chooseRating + parseRole + parseSelfRating + decideLocally + hook/route + memory-store assertions passed",
+		"all checkConfig + writeOwnConfig + chooseRating + parseRole + parseSelfRating + decideLocally + hook/route + memory-store + sticky-tier assertions passed",
 	);
 }
 

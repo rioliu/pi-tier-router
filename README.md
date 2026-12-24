@@ -40,8 +40,13 @@ prompt arrives (before_agent_start)
   5. neither -> keep the current model (flash for a new session); routing stops
 ```
 
-- **One prompt, one decision** — the next prompt re-decides, so a hard task can escalate without
-  locking the whole session to pro.
+- **One prompt, one decision, a sticky tier** — every prompt re-decides, but the verdict is
+  applied through the sticky tier (default `policy: "sticky"`): escalation to pro switches
+  **once** — the one prompt-cache miss worth paying — and a flash verdict while pro is held is
+  suppressed instead of re-billing the whole context for a downgrade. The tier reopens only
+  where a switch is cheap: a new session branch, a compaction that shrinks the context by more
+  than half, or a retry leaving the model that just failed. Set `"policy": "per-prompt"` to
+  apply every verdict instead.
 - **Local first**: routine and obviously hard prompts never reach a model. `/auto-router status`
   reports how often the local layer decided on its own. Signals cover **English and Chinese**
   (stack traces are language-neutral), and the scan looks at the first 32 KB only — a 1 MB paste
@@ -53,7 +58,8 @@ prompt arrives (before_agent_start)
   it by hand is always safe — the store rebuilds itself.
 - **Jev is optional**, never a dependency — consulted only when the local layer abstains *and* the
   flash model is unsure.
-- **Compaction summaries** always run on the flash model.
+- **Compaction summaries** always run on the flash model — and a compaction ends the sticky
+  epoch: with a small context the switch is cheap, so the held downgrade is finally taken.
 - The model-based decision is bounded at 10s and uses minimal reasoning, so it never holds up a turn.
 
 ## Install
@@ -106,12 +112,19 @@ it loads**, so uninstalling leaves nothing behind.
 
 Values are `provider/model-id` (split on the **first** slash, so ids containing slashes work, e.g. `openrouter/typesafe/jev-1.13`). The two roles may live on different providers. Omitted or malformed keys fall back to a MiMo pair.
 
+Two optional keys, edited by hand (the wizard never rewrites them):
+
+| key | default | effect |
+|---|---|---|
+| `policy` | `"sticky"` | `"sticky"` holds the tier: one-way escalation, downgrades only at a new branch / compaction / retry-off-the-failing-model. `"per-prompt"` applies every verdict, paying a prompt-cache miss on each flip. |
+| `notice-switches` | `true` | notify once per applied model switch, with the estimated re-billed tokens and cost. |
+
 Create or change it with the built-in wizard:
 
 | command | effect |
 |---|---|
 | `/auto-router` | interactive: pick both roles from the models Pi can reach |
-| `/auto-router status` | show config path, both roles, whether the pair resolves, current default |
+| `/auto-router status` | show config path, both roles, whether the pair resolves, current default, and the sticky-tier counters (switches, suppressed, estimated miss cost) |
 | `/auto-router memory` | show the decision store: path, size, ring fill, session reuse, recent verdicts |
 | `/auto-router memory reset` | wipe the store — it rebuilds itself from new verdicts |
 | `/auto-router set flash=<provider/id> pro=<provider/id>` | write the config and reload |
